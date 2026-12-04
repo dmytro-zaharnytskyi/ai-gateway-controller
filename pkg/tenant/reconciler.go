@@ -847,14 +847,14 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 
 	log.Info("praxis-extproc install applied",
 		"tenantID", tenantID, "namespace", gatewayNamespace, "gatewayName", gatewayName)
-	if missingInfraNamespace {
-		// The bypass route names were rendered unqualified; re-apply once the
-		// MaasTenantConfig publishes its infrastructure namespace.
-		return ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
-	}
 	resync, err := r.finishStandbyDrain(ctx, log, mtc, tenantID, gatewayNamespace)
 	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if missingInfraNamespace {
+		// The bypass route names were rendered unqualified; re-apply once the
+		// MaasTenantConfig publishes its infrastructure namespace.
+		resync = noLaterThan(resync, constants.NotReadyRequeueInterval)
 	}
 	return ctrl.Result{RequeueAfter: resync}, nil
 }

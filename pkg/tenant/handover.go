@@ -271,7 +271,22 @@ func (r *Reconciler) prepareStandby(ctx context.Context, log logr.Logger, mtc *u
 	// Answer before the first standby object exists, so maas-controller stops
 	// counting towards its fallback and a failed pass still leaves the marker
 	// cleanup looks for.
-	return true, r.markPraxisStandby(ctx, mtc, PraxisStandbyStaging)
+	return true, r.answerStandbyRequest(ctx, mtc)
+}
+
+// answerStandbyRequest writes PraxisStandbyStaging, which tells maas-controller
+// that a standby is on its way. maas-controller deletes IPP first when no
+// answer comes in time, and both controllers decide on what they last read.
+// So each write names the version of the MaasTenantConfig it read: the one
+// that lands second is refused, and its controller reads the other's decision
+// before it tries again.
+func (r *Reconciler) answerStandbyRequest(ctx context.Context, mtc *unstructured.Unstructured) error {
+	base := mtc.DeepCopy()
+	setPraxisStandby(mtc, PraxisStandbyStaging, handoverNow())
+	if err := r.Client.Patch(ctx, mtc, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("answer the standby request with %s=%q: %w", AnnotationPraxisStandby, PraxisStandbyStaging, err)
+	}
+	return nil
 }
 
 // handoverDrain is how long a standby keeps running after the gateway left it,
@@ -306,10 +321,16 @@ func (r *Reconciler) finishStandbyDrain(ctx context.Context, log logr.Logger, mt
 	if remaining <= 0 {
 		return r.ResyncInterval, r.retireStandby(ctx, log, mtc, tenantID, gatewayNamespace)
 	}
-	if r.ResyncInterval > 0 && r.ResyncInterval < remaining {
-		return r.ResyncInterval, nil
+	return noLaterThan(r.ResyncInterval, remaining), nil
+}
+
+// noLaterThan returns the requeue delay that comes first. A delay of zero or
+// less asks for no requeue, so limit applies.
+func noLaterThan(delay, limit time.Duration) time.Duration {
+	if delay <= 0 || delay > limit {
+		return limit
 	}
-	return remaining, nil
+	return delay
 }
 
 // pruneNemoCallerRBACAfterApply prunes the NeMo caller grants that resources

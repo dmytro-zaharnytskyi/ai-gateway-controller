@@ -445,6 +445,10 @@ Two more `MaasTenantConfig` annotations carry this; see maas-controller's
   or maas-controller fell back to deleting IPP first) deletes the standby. A
   maas-controller without the handover never sets the request, and the
   handshake above runs unchanged.
+- The answer `staging` and maas-controller's fallback are each written against
+  the version of the `MaasTenantConfig` their controller read. Of an answer and
+  a fallback decided at the same moment only the first lands, and the other
+  controller reads it before it tries again.
 - While a standby exists the tenant runs two ExtProc sets: IPP and the standby,
   then the standby and the tenant's own.
 - Not covered: ExternalModels are served by IPP until the takeover and by the

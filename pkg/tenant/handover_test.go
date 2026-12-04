@@ -587,6 +587,35 @@ func TestHandoverStagesStandbyNextToLegacyIPP(t *testing.T) {
 	}
 }
 
+// maas-controller deletes IPP first when no answer comes in time. An answer
+// decided on an older read must not land on top of that.
+func TestHandoverAnswerIsRefusedOnceTheTenantConfigChanged(t *testing.T) {
+	h := newHandoverRun(t, map[string]string{AnnotationPayloadProcessingHandover: PayloadProcessingHandoverRequested}, legacyEnvoyFilter())
+	read := NewMaasTenantConfig()
+	if err := h.client.Get(context.Background(), mtcRequest(handoverNamespace).NamespacedName, read); err != nil {
+		t.Fatalf("get MaasTenantConfig: %v", err)
+	}
+	fellBack := read.DeepCopy()
+	annotations := fellBack.GetAnnotations()
+	annotations[AnnotationPayloadProcessingHandover] = "fallback"
+	fellBack.SetAnnotations(annotations)
+	if err := h.client.Update(context.Background(), fellBack); err != nil {
+		t.Fatalf("update MaasTenantConfig: %v", err)
+	}
+
+	_, err := h.r.prepareStandby(context.Background(), ctrl.Log, read, handoverNamespace)
+
+	if !apierrors.IsConflict(err) {
+		t.Fatalf("prepareStandby error = %v, want a conflict", err)
+	}
+	if value, present := h.annotations(t)[AnnotationPraxisStandby]; present {
+		t.Fatalf("%s = %q, want no answer to a request that is over", AnnotationPraxisStandby, value)
+	}
+	if applied := h.applied(); len(applied) != 0 {
+		t.Fatalf("applied %v, want nothing", applied)
+	}
+}
+
 func TestHandoverRetiresStandbyWhenTheRequestIsWithdrawn(t *testing.T) {
 	standby := StandbyID(handoverTenant)
 	objects := append(extProcDeployments(standby, true),
@@ -883,6 +912,28 @@ func TestHandoverDeletesTheStandbyAfterItsDrain(t *testing.T) {
 		// standby's clusters.
 		h.reconcile(t)
 		requireRouting(t, h.envoyFilter, handoverNamespace, handoverTenant, handoverTenant)
+	})
+
+	t.Run("drain ended before the tenant published its infrastructure namespace", func(t *testing.T) {
+		h := newHandoverRun(t, retiringSince(defaultHandoverDrain, nil), objects()...)
+		mtc := NewMaasTenantConfig()
+		if err := h.client.Get(context.Background(), mtcRequest(handoverNamespace).NamespacedName, mtc); err != nil {
+			t.Fatalf("get MaasTenantConfig: %v", err)
+		}
+		unstructured.RemoveNestedField(mtc.Object, "status", "infraNamespace")
+		if err := h.client.Update(context.Background(), mtc); err != nil {
+			t.Fatalf("update MaasTenantConfig: %v", err)
+		}
+
+		if res := h.reconcile(t); res.RequeueAfter != constants.NotReadyRequeueInterval {
+			t.Fatalf("RequeueAfter = %v, want %v until the namespace is published", res.RequeueAfter, constants.NotReadyRequeueInterval)
+		}
+		if gone := missing(t, h, standbyOnly); len(gone) != len(standbyOnly) {
+			t.Fatalf("deleted %v of the standby, want all of %v", gone, slices.Sorted(maps.Keys(standbyOnly)))
+		}
+		if value, present := h.annotations(t)[AnnotationPraxisStandby]; present {
+			t.Errorf("%s = %q, want it removed", AnnotationPraxisStandby, value)
+		}
 	})
 }
 
