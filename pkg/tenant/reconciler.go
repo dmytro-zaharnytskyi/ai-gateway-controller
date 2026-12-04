@@ -624,11 +624,20 @@ func (r *Reconciler) preparePraxisOwnerForApply(
 		return nil, "", "", ctrl.Result{}, fmt.Errorf("ensure praxis may deploy: %w", err)
 	}
 	if !ready {
+		stage, err := r.prepareStandby(ctx, log, mtc, gatewayNamespace)
+		if err != nil {
+			return nil, "", "", ctrl.Result{}, err
+		}
+		if stage {
+			// The legacy IPP serves and maas-controller asked for a standby
+			// next to it; reconcilePraxis stages it.
+			return aitenant, gatewayName, gatewayNamespace, ctrl.Result{}, nil
+		}
 		// Only MaasTenantConfig annotations end this wait (the handoff status,
-		// including this pass's own claim, and the backend selection), and the
-		// MaasTenantConfig watch admits every annotation change, so there is
-		// nothing to poll. A new input that is not an annotation needs its own
-		// watch.
+		// including this pass's own claim, the handover request, and the
+		// backend selection), and the MaasTenantConfig watch admits every
+		// annotation change, so there is nothing to poll. A new input that is
+		// not an annotation needs its own watch.
 		log.Info("waiting for the payload-processing handoff before applying praxis-extproc",
 			"status", PayloadProcessingStatus(mtc))
 		return nil, "", "", ctrl.Result{}, nil
@@ -645,6 +654,10 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 	if err != nil || aitenant == nil {
 		return result, err
 	}
+	// Outside a handover from the legacy IPP the plan is phaseServe under the
+	// tenant's own names, which is everything below as it always ran.
+	plan := planPraxis(mtc, tenantID)
+	namingID := plan.namingID
 
 	// The maas-api HTTPRoute lives in the tenant's infrastructure namespace,
 	// and the EnvoyFilter's route-name matches must be qualified with it
@@ -675,7 +688,7 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 		MaaSAPIRouteNamespace: infraNamespace,
 	})
 
-	resources, err = Rename(resources, tenantID, gatewayNamespace)
+	resources, err = Rename(resources, namingID, gatewayNamespace)
 	if err != nil {
 		// Not retryable until the tenant's name changes: don't requeue, or
 		// every resync would fail identically for the same reason. A future
@@ -690,35 +703,29 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 	extProcMaxBodyBytes := resolveExtProcMaxBodyBytes(mtc, log)
 	extProcResponseBodyMode := constrainExtProcResponseBodyMode(
 		resolveExtProcResponseBodyMode(mtc, log), apiTranslation, false, log)
-	if err := configureSharedExtProc(resources, tenantID, gatewayNamespace, apiTranslation, extProcMaxBodyBytes, extProcResponseBodyMode); err != nil {
+	if err := configureSharedExtProc(resources, namingID, gatewayNamespace, apiTranslation, extProcMaxBodyBytes, extProcResponseBodyMode); err != nil {
 		return ctrl.Result{}, fmt.Errorf("configure shared ExtProc: %w", err)
 	}
 	tenantNamespace := mtc.GetNamespace()
-	runtimeCandidates, serving, overlayReady, reason, err := r.resolvePraxisRuntimeCandidates(
-		ctx, tenantNamespace, gatewayName, gatewayNamespace, apiTranslation)
+	runtimeCandidates, serving, overlayReady, err := r.externalModelServing(
+		ctx, log, plan, tenantID, tenantNamespace, gatewayName, gatewayNamespace, apiTranslation)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if !overlayReady {
-		log.Info("routing overlay is not ready for ExternalModel ExtProc", "reason", reason, "namespace", tenantNamespace)
 		return ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
 	}
-	if !serving {
-		if err := r.cleanupExternalModelResources(ctx, tenantID, gatewayNamespace, tenantNamespace); err != nil {
-			return ctrl.Result{}, fmt.Errorf("clean up ExternalModel ExtProc resources: %w", err)
-		}
-	}
 
-	resources, err = SplitPostAuthResources(resources, tenantID, gatewayNamespace, tenantNamespace)
+	resources, err = SplitPostAuthResources(resources, namingID, gatewayNamespace, tenantNamespace)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("split ExternalModel ExtProc resources: %w", err)
 	}
 	if serving {
-		if err := configureExternalModelExtProc(resources, tenantID, tenantNamespace, runtimeCandidates, apiTranslation, extProcMaxBodyBytes); err != nil {
+		if err := configureExternalModelExtProc(resources, namingID, tenantNamespace, runtimeCandidates, apiTranslation, extProcMaxBodyBytes); err != nil {
 			return ctrl.Result{}, fmt.Errorf("configure ExternalModel ExtProc: %w", err)
 		}
 	} else {
-		resources = RemoveExternalModelResources(resources, tenantID)
+		resources = RemoveExternalModelResources(resources, namingID)
 	}
 	extProcMaxRequests := resolveExtProcMaxRequests(mtc, log)
 	if err := configureExtProcConcurrency(resources, extProcMaxRequests); err != nil {
@@ -729,7 +736,7 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 	}
 	resources = omitNetworkPolicies(resources, r.SkipNetworkPolicy, log, gatewayNamespace)
 	scaling := resolveIPPScaling(mtc, log)
-	if err := configureIPPScaling(log, &resources, tenantID, gatewayNamespace, scaling); err != nil {
+	if err := configureIPPScaling(log, &resources, namingID, gatewayNamespace, scaling); err != nil {
 		return ctrl.Result{}, fmt.Errorf("configure IPP scaling: %w", err)
 	}
 	for i := range resources {
@@ -761,7 +768,7 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 		extProcResponseBodyMode, false, calloutsNeedResponseBody(callouts), log,
 	); constrained != extProcResponseBodyMode {
 		extProcResponseBodyMode = constrained
-		if err := configureSharedExtProcResponseMode(resources, tenantID, extProcResponseBodyMode, apiTranslation); err != nil {
+		if err := configureSharedExtProcResponseMode(resources, namingID, extProcResponseBodyMode, apiTranslation); err != nil {
 			return ctrl.Result{}, fmt.Errorf("configure shared ExtProc response mode: %w", err)
 		}
 	}
@@ -770,7 +777,7 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 		reader = r.Client
 	}
 	bindNemoPodSelectors(ctx, reader, callouts)
-	resources, err = configureNemoCallouts(resources, tenantID, gatewayNamespace, tenantNamespace, callouts)
+	resources, err = configureNemoCallouts(resources, namingID, gatewayNamespace, tenantNamespace, callouts)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("compile NeMo callouts: %w", err)
 	}
@@ -781,14 +788,16 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.waitForForeignOwnership(ctx, resources); err != nil {
+	plan.separateStandbyClusters(resources, mtc, tenantID, gatewayNamespace)
+	resources, envoyFilters, takenOver := plan.holdBackEnvoyFilters(resources, tenantID)
+	if err := r.waitForForeignOwnership(ctx, slices.Concat(resources, envoyFilters), takenOver); err != nil {
 		log.Info("praxis-extproc resources are still owned by another controller; waiting for handoff", "error", err)
 		return ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
 	}
 
 	// RHOAIENG-98846: do not ForceOwnership-overwrite a leftover IPP plugins
 	// ConfigMap unless the operator force-annotated the MaasTenantConfig.
-	if err := r.ensurePluginsConfigMapMigrationAllowed(ctx, mtc, gatewayNamespace, tenantID); err != nil {
+	if err := r.ensurePluginsConfigMapMigrationAllowed(ctx, mtc, gatewayNamespace, namingID); err != nil {
 		return r.pluginsMigrationGateResult(ctx, log, mtc, err)
 	}
 
@@ -811,10 +820,13 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 		log.Error(err, "praxis-extproc apply failed for tenant; will retry")
 		return ctrl.Result{}, fmt.Errorf("apply: %w", err)
 	}
-	if err := r.cleanupOrphanedIPPHPAs(ctx, tenantID, gatewayNamespace, scaling); err != nil {
+	if done, result, err := r.advanceHandover(ctx, log, mtc, plan, gatewayNamespace, envoyFilters); !done {
+		return result, err
+	}
+	if err := r.cleanupOrphanedIPPHPAs(ctx, namingID, gatewayNamespace, scaling); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.pruneNemoCallerRBAC(ctx, tenantNamespace, resources); err != nil {
+	if err := r.pruneNemoCallerRBACAfterApply(ctx, mtc, tenantNamespace, resources); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -840,7 +852,57 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 		// MaasTenantConfig publishes its infrastructure namespace.
 		return ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
 	}
-	return ctrl.Result{RequeueAfter: r.ResyncInterval}, nil
+	resync, err := r.finishStandbyDrain(ctx, log, mtc, tenantID, gatewayNamespace)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: resync}, nil
+}
+
+// advanceHandover finishes the apply of a handover phase after the ExtProc of
+// plan was applied. done reports that the gateway uses that ExtProc, as it
+// does in every pass without a handover, and the pass goes on as a serving
+// one; otherwise the caller returns result.
+func (r *Reconciler) advanceHandover(
+	ctx context.Context,
+	log logr.Logger,
+	mtc *unstructured.Unstructured,
+	plan praxisPlan,
+	gatewayNamespace string,
+	envoyFilters []unstructured.Unstructured,
+) (done bool, result ctrl.Result, err error) {
+	if plan.phase == phaseServe {
+		return true, ctrl.Result{}, nil
+	}
+	available, err := r.extProcAvailable(ctx, plan.namingID, gatewayNamespace)
+	if err != nil {
+		return false, ctrl.Result{}, err
+	}
+	if !available {
+		// Nothing this controller watches reports a Deployment becoming
+		// available, so the wait polls. The gateway keeps its current backend.
+		log.Info("praxis-extproc is not available yet; the gateway keeps its current payload-processing backend",
+			"namingID", plan.namingID, "namespace", gatewayNamespace)
+		return false, ctrl.Result{RequeueAfter: constants.NotReadyRequeueInterval}, nil
+	}
+	if plan.phase == phaseStage {
+		// maas-controller answers with the status, which starts the next pass.
+		log.Info("praxis standby is available", "namespace", gatewayNamespace)
+		return false, ctrl.Result{RequeueAfter: r.ResyncInterval}, r.markPraxisStandby(ctx, mtc, PraxisStandbyReady)
+	}
+	if err := render.Apply(ctx, r.Client, envoyFilters); err != nil {
+		log.Error(err, "praxis-extproc EnvoyFilter apply failed for tenant; will retry")
+		return false, ctrl.Result{}, fmt.Errorf("apply EnvoyFilters: %w", err)
+	}
+	next := PraxisStandbyActive
+	if plan.phase == phaseSettle {
+		next = PraxisStandbyRetiring
+	}
+	log.Info("gateway moved to the available praxis-extproc", "namingID", plan.namingID, "standby", next)
+	if err := r.markPraxisStandby(ctx, mtc, next); err != nil {
+		return false, ctrl.Result{}, err
+	}
+	return true, ctrl.Result{}, nil
 }
 
 // pluginsMigrationGateResult maps an ensurePluginsConfigMapMigrationAllowed
@@ -941,6 +1003,40 @@ func (r *Reconciler) omitOptionalUnavailableResources(ctx context.Context, log l
 		}
 	}
 	return r.omitUnmanagedReleasedPluginConfigMaps(ctx, log, reader, forcePayloadProcessingMigration(mtc), out)
+}
+
+// externalModelServing resolves what the tenant's ExternalModel ExtProc serves
+// in this pass, and removes that ExtProc when it serves nothing. A false
+// overlayReady with a nil error means the routing overlay is not ready yet.
+//
+// A standby next to the legacy IPP has no ExternalModel ExtProc: IPP serves
+// the tenant's ExternalModels until the status is steady, and the
+// ExternalModel reconciler publishes no routing overlay before that.
+func (r *Reconciler) externalModelServing(
+	ctx context.Context,
+	log logr.Logger,
+	plan praxisPlan,
+	tenantID, tenantNamespace, gatewayName, gatewayNamespace string,
+	apiTranslation bool,
+) (candidates []envelope.Candidate, serving, overlayReady bool, err error) {
+	if plan.phase == phaseStage {
+		return nil, false, true, nil
+	}
+	candidates, serving, overlayReady, reason, err := r.resolvePraxisRuntimeCandidates(
+		ctx, tenantNamespace, gatewayName, gatewayNamespace, apiTranslation)
+	if err != nil {
+		return nil, false, false, err
+	}
+	if !overlayReady {
+		log.Info("routing overlay is not ready for ExternalModel ExtProc", "reason", reason, "namespace", tenantNamespace)
+		return nil, false, false, nil
+	}
+	if !serving {
+		if err := r.cleanupExternalModelResources(ctx, tenantID, gatewayNamespace, tenantNamespace); err != nil {
+			return nil, false, false, fmt.Errorf("clean up ExternalModel ExtProc resources: %w", err)
+		}
+	}
+	return candidates, serving, true, nil
 }
 
 func (r *Reconciler) resolvePraxisRuntimeCandidates(
@@ -1361,9 +1457,15 @@ func overlayNotReady(reason string) (bool, string, error) {
 
 const managedByLabel = "app.kubernetes.io/managed-by"
 
-func (r *Reconciler) waitForForeignOwnership(ctx context.Context, resources []unstructured.Unstructured) error {
+// waitForForeignOwnership refuses to apply over an object another controller
+// manages. takenOver names the one EnvoyFilter a handover replaces in place;
+// empty exempts nothing.
+func (r *Reconciler) waitForForeignOwnership(ctx context.Context, resources []unstructured.Unstructured, takenOver string) error {
 	for i := range resources {
 		desired := &resources[i]
+		if takenOver != "" && desired.GetKind() == gvkEnvoyFilter.Kind && desired.GetName() == takenOver {
+			continue
+		}
 		current := &unstructured.Unstructured{}
 		current.SetGroupVersionKind(desired.GroupVersionKind())
 		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(desired), current); err != nil {
@@ -1569,13 +1671,33 @@ func (r *Reconciler) removeFinalizer(ctx context.Context, mtc *unstructured.Unst
 // shared ClusterRole itself is left for the platform owner to remove
 // once no other consumer (legacy IPP) still references it.
 func (r *Reconciler) cleanup(ctx context.Context, tenantID, gatewayNamespace, tenantNamespace string) error {
-	type target struct {
-		gvk       schema.GroupVersionKind
-		name      string
-		namespace string
+	for _, t := range cleanupTargets(tenantID, gatewayNamespace, tenantNamespace) {
+		if err := r.deleteResourceIfOwned(ctx, t.gvk, t.name, t.namespace); err != nil {
+			return err
+		}
 	}
+	// A tenant in or after a handover from the legacy IPP may also have a standby.
+	if err := r.deleteStandbyResources(ctx, tenantID, gatewayNamespace, tenantNamespace); err != nil {
+		return err
+	}
+	if err := r.pruneNemoCallerRBAC(ctx, tenantNamespace, nil); err != nil {
+		return err
+	}
+	r.nemoOutsideInfra.Delete(tenantNamespace)
+	return r.cleanupAttachmentState(ctx, tenantNamespace)
+}
 
-	targets := []target{
+// cleanupTarget is one object cleanup deletes when this controller owns it.
+type cleanupTarget struct {
+	gvk       schema.GroupVersionKind
+	name      string
+	namespace string
+}
+
+// cleanupTargets lists every object this controller may have applied for a
+// tenant under tenantID, which is the tenant identifier or its StandbyID.
+func cleanupTargets(tenantID, gatewayNamespace, tenantNamespace string) []cleanupTarget {
+	return []cleanupTarget{
 		{gvkDeployment, PayloadProcessingDeploymentName(tenantID), gatewayNamespace},
 		{gvkDeployment, PayloadPreProcessingDeploymentName(tenantID), gatewayNamespace},
 		{gvkDeployment, PayloadProcessingDeploymentName(tenantID), tenantNamespace},
@@ -1610,17 +1732,6 @@ func (r *Reconciler) cleanup(ctx context.Context, tenantID, gatewayNamespace, te
 		{gvkHPA, PayloadProcessingHPAName(tenantID), gatewayNamespace},
 		{gvkHPA, PayloadPreProcessingHPAName(tenantID), gatewayNamespace},
 	}
-
-	for _, t := range targets {
-		if err := r.deleteResourceIfOwned(ctx, t.gvk, t.name, t.namespace); err != nil {
-			return err
-		}
-	}
-	if err := r.pruneNemoCallerRBAC(ctx, tenantNamespace, nil); err != nil {
-		return err
-	}
-	r.nemoOutsideInfra.Delete(tenantNamespace)
-	return r.cleanupAttachmentState(ctx, tenantNamespace)
 }
 
 // cleanupAttachmentState removes what ExternalModels from other namespaces

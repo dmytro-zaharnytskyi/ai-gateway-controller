@@ -407,6 +407,50 @@ doc comment for the full state machine this mirrors. In short:
   controller writes `cleanup-complete` (`MarkPayloadProcessingCleanupComplete`)
   so maas-controller may claim to absent and (re)deploy legacy IPP.
 
+#### IPP to Praxis handover without a serving gap (RHAI-48850)
+
+The handshake above deletes IPP before Praxis starts, because both use the
+same names. To keep a tenant served through the switch, maas-controller asks
+for a **standby** first: the pre- and post-auth ExtProc under names IPP does
+not hold (`tenant.StandbyID`, for example `payload-processing--praxis-<tenant>`).
+Two more `MaasTenantConfig` annotations carry this; see maas-controller's
+`tenantreconcile.AnnotationPayloadProcessingHandover` doc comment for its side.
+
+| `payload-processing-status` | `payload-processing-handover` (maas-controller) | `praxis-standby` (this controller) | This controller |
+|---|---|---|---|
+| absent | `requested` | absent, `staging` | Applies the standby without EnvoyFilters and without ExternalModel resources; writes `ready` once both Deployments are available. |
+| `steady` | `requested` | `ready` | IPP's writers are stopped and IPP still serves. Once the standby is available, applies the tenant's EnvoyFilter over maas-controller's, in place; writes `active`. |
+| `steady` | `draining` | `active` | Serves from the standby. IPP finishes its requests under the tenant's names and maas-controller deletes it. |
+| `steady` | absent | `active` | Applies the ExtProc under the tenant's own names, moves the EnvoyFilters to it once it is available; writes `retiring`. |
+| `steady` | absent | `retiring` | Deletes the standby after the drain and removes the marker. The tenant is as if it had always run Praxis. |
+
+- The EnvoyFilters and the ExternalModel ExtProc keep the tenant's own names
+  under a standby identifier (`canonicalID`): the handover never has two
+  EnvoyFilters, and the ExternalModel ExtProc does not move twice.
+- The tenant settles on its own names because everything else, including the
+  switch back to IPP and existing tooling, expects Praxis under them. The cost
+  is a second EnvoyFilter change and a second drain.
+- Under a standby identifier every EnvoyFilter, the ExternalModel filters
+  included, names the shared ExtProc clusters with the `-standby` suffix, and
+  while the standby marker is set the tenant's own EnvoyFilter defines them
+  next to its own (`separateStandbyClusters`). Envoy resets every stream on a cluster whose
+  definition changes, so the gateway moves by its filters naming other
+  clusters, never by sending a cluster elsewhere: an open connection keeps the
+  filters and clusters it had until the gateway's listener drain ends (45 s
+  with the default OpenShift gateway proxy settings). That drain, not the
+  handover drain, bounds a response that streams across either move.
+- The drain is 2 minutes, or `maas.opendatahub.io/payload-processing-handover-drain`
+  (0s to 30m) on the `MaasTenantConfig`. Both controllers read it.
+- A request withdrawn while the status is absent (the migration gate blocked,
+  or maas-controller fell back to deleting IPP first) deletes the standby. A
+  maas-controller without the handover never sets the request, and the
+  handshake above runs unchanged.
+- While a standby exists the tenant runs two ExtProc sets: IPP and the standby,
+  then the standby and the tenant's own.
+- Not covered: ExternalModels are served by IPP until the takeover and by the
+  ExternalModel ExtProc only after it, so they can see a gap; the switch back
+  to IPP still deletes Praxis first.
+
 ### Plugins ConfigMap migration gate (RHOAIENG-98846)
 
 maas-controller fingerprints the live `payload-processing-plugins` ConfigMap

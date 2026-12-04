@@ -19,6 +19,7 @@ package tenant
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/util/retry"
@@ -100,12 +101,15 @@ func claimPraxisSteady(ctx context.Context, c client.Client, mtc *unstructured.U
 // MarkPayloadProcessingCleanupComplete is this controller's switch-off "done"
 // signal: after a full praxis-extproc cleanup, write cleanup-complete so
 // maas-controller may claim (delete to absent) and redeploy legacy IPP.
+//
+// The cleanup also removed any standby, so its marker goes with the same write.
 func MarkPayloadProcessingCleanupComplete(ctx context.Context, c client.Client, mtc *unstructured.Unstructured) error {
-	if PayloadProcessingStatus(mtc) == PayloadProcessingStatusCleanupComplete {
+	if PayloadProcessingStatus(mtc) == PayloadProcessingStatusCleanupComplete && PraxisStandby(mtc) == "" {
 		return nil
 	}
 	base := mtc.DeepCopy()
 	setPayloadProcessingStatus(mtc, PayloadProcessingStatusCleanupComplete)
+	setPraxisStandby(mtc, "", time.Time{})
 	return c.Patch(ctx, mtc, client.MergeFrom(base))
 }
 

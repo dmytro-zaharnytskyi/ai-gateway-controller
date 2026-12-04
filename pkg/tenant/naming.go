@@ -16,7 +16,37 @@ limitations under the License.
 
 package tenant
 
-import "knative.dev/pkg/kmeta"
+import (
+	"strings"
+
+	"knative.dev/pkg/kmeta"
+)
+
+// standbyIDPrefix starts every standby identifier. No AITenant name starts
+// with "-", so a standby name never equals a name of another tenant.
+const standbyIDPrefix = "-praxis"
+
+// StandbyID returns the identifier that names a tenant's standby ExtProc: the
+// pre- and post-auth Deployments and what belongs to them, applied next to a
+// legacy IPP that still holds the tenant's own names (see
+// AnnotationPayloadProcessingHandover). The ExternalModel ExtProc and the
+// EnvoyFilters never collide with IPP and keep the tenant's own names under
+// either identifier.
+func StandbyID(tenantID string) string {
+	if tenantID == "" {
+		return standbyIDPrefix
+	}
+	return standbyIDPrefix + "-" + tenantID
+}
+
+// canonicalID returns the tenant identifier a standby identifier was made
+// from, and any other identifier unchanged.
+func canonicalID(id string) string {
+	if id == standbyIDPrefix {
+		return ""
+	}
+	return strings.TrimPrefix(id, standbyIDPrefix+"-")
+}
 
 // ID returns the resource-naming tenant identifier for an AITenant name.
 // The default/legacy AITenant keeps the empty identifier so its resources
@@ -73,15 +103,15 @@ func PayloadProcessingPostServiceAccountName(tenantID string) string {
 // account for the ExternalModel-only header-phase ExtProc. It is separate from
 // both the pre-auth account and MaaS's existing post-auth account.
 func PayloadProcessingExternalModelServiceAccountName(tenantID string) string {
-	return ResourceName(PayloadProcessingExternalModelName, tenantID)
+	return ResourceName(PayloadProcessingExternalModelName, canonicalID(tenantID))
 }
 
 func PayloadProcessingExternalModelDeploymentName(tenantID string) string {
-	return ResourceName(PayloadProcessingExternalModelName, tenantID)
+	return ResourceName(PayloadProcessingExternalModelName, canonicalID(tenantID))
 }
 
 func PayloadProcessingExternalModelServiceName(tenantID string) string {
-	return ResourceName(PayloadProcessingExternalModelName, tenantID)
+	return ResourceName(PayloadProcessingExternalModelName, canonicalID(tenantID))
 }
 
 // PayloadProcessingTLSSecretName is the OpenShift service-ca secret annotated
@@ -103,15 +133,17 @@ func PayloadProcessingExternalModelTLSSecretName(tenantID string) string {
 }
 
 func PayloadProcessingExternalModelPluginsConfigMapForTenant(tenantID string) string {
-	return ResourceName(PayloadProcessingExternalModelName+"-plugins", tenantID)
+	return ResourceName(PayloadProcessingExternalModelName+"-plugins", canonicalID(tenantID))
 }
 
 func PayloadProcessingNetworkPolicyName(tenantID string) string {
 	return ResourceName(PayloadProcessingName, tenantID)
 }
 
+// PayloadProcessingEnvoyFilterName is the same for a tenant's standby
+// identifier: the handover replaces the one EnvoyFilter in place (see StandbyID).
 func PayloadProcessingEnvoyFilterName(tenantID string) string {
-	return ResourceName(PayloadProcessingName, tenantID)
+	return ResourceName(PayloadProcessingName, canonicalID(tenantID))
 }
 
 func PayloadProcessingHPAName(tenantID string) string {
@@ -127,13 +159,13 @@ func PayloadPreProcessingHPAName(tenantID string) string {
 // tenant-owned base EnvoyFilter prevents concurrent reconcilers from losing
 // each other's configPatches.
 func PayloadProcessingExternalModelEnvoyFilterName(tenantID string) string {
-	return ResourceName(PayloadProcessingExternalModelName+"-routes", tenantID)
+	return ResourceName(PayloadProcessingExternalModelName+"-routes", canonicalID(tenantID))
 }
 
 // PayloadProcessingExternalModelFilterNameForTenant returns the name of the
 // controller-owned static ExternalModel filter resource for a tenant.
 func PayloadProcessingExternalModelFilterNameForTenant(tenantID string) string {
-	return ResourceName(PayloadProcessingExternalModelFilterName, tenantID)
+	return ResourceName(PayloadProcessingExternalModelFilterName, canonicalID(tenantID))
 }
 
 func PayloadProcessingPluginsConfigMapForTenant(tenantID string) string {

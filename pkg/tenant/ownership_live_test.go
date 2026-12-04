@@ -31,7 +31,7 @@ func TestWaitForForeignOwnershipUsesLiveReads(t *testing.T) {
 	liveClient := fake.NewClientBuilder().WithScheme(scheme).WithObjects(foreign).Build()
 
 	r := &Reconciler{Client: cacheClient, APIReader: liveClient}
-	err := r.waitForForeignOwnership(context.Background(), []unstructured.Unstructured{*desired})
+	err := r.waitForForeignOwnership(context.Background(), []unstructured.Unstructured{*desired}, "")
 	if err == nil {
 		t.Fatal("expected foreign ownership error from live client")
 	}
@@ -91,7 +91,7 @@ func TestWaitForForeignOwnershipIgnoresNoMatch(t *testing.T) {
 	}).Build()
 
 	r := &Reconciler{Client: liveClient, APIReader: liveClient}
-	if err := r.waitForForeignOwnership(context.Background(), []unstructured.Unstructured{*monitor}); err != nil {
+	if err := r.waitForForeignOwnership(context.Background(), []unstructured.Unstructured{*monitor}, ""); err != nil {
 		t.Fatalf("waitForForeignOwnership: %v", err)
 	}
 }

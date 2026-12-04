@@ -105,6 +105,58 @@ const (
 	// deploy/resume. Legacy treats this as blocked.
 	PayloadProcessingStatusSteady = "steady"
 
+	// AnnotationPayloadProcessingHandover is maas-controller's side of the
+	// make-before-break IPP to Praxis switch (mirrors maas-controller's
+	// tenantreconcile.AnnotationPayloadProcessingHandover; only maas-controller
+	// writes it). The legacy IPP keeps the tenant's names and keeps serving
+	// until this controller has moved the gateway to a Praxis ExtProc that is
+	// already running:
+	//
+	//   - PayloadProcessingHandoverRequested with the status absent: apply a
+	//     standby ExtProc next to IPP (see StandbyID), without EnvoyFilters,
+	//     and report it on AnnotationPraxisStandby.
+	//   - PayloadProcessingHandoverRequested with the status steady: IPP's
+	//     writers are stopped. Replace the tenant's EnvoyFilter in place, once
+	//     the standby is available.
+	//   - any other value with the status steady: the gateway uses the
+	//     standby, and IPP still runs under the tenant's names until
+	//     maas-controller deletes it.
+	//   - any other value with the status absent: maas-controller deletes IPP
+	//     first after all. A standby that exists is deleted.
+	//   - absent: no IPP is left. A tenant still on its standby moves to its
+	//     own names.
+	AnnotationPayloadProcessingHandover = "maas.opendatahub.io/payload-processing-handover"
+
+	// PayloadProcessingHandoverRequested asks this controller for a standby.
+	PayloadProcessingHandoverRequested = "requested"
+
+	// AnnotationPayloadProcessingHandoverDrain overrides how long a replaced
+	// ExtProc keeps running after traffic has moved (mirrors maas-controller's
+	// annotation of the same name): a Go duration from 0s to 30m, 2m when
+	// absent.
+	AnnotationPayloadProcessingHandoverDrain = "maas.opendatahub.io/payload-processing-handover-drain"
+
+	// AnnotationPraxisStandby is this controller's side of the handover, and
+	// while set the tenant has resources under its standby names. Only this
+	// controller writes it:
+	//
+	//   - PraxisStandbyStaging: the standby is applied and not yet available.
+	//   - PraxisStandbyReady: the standby is available. maas-controller stops
+	//     the IPP writers and sets the status on this value.
+	//   - PraxisStandbyActive: the gateway uses the standby.
+	//   - PraxisStandbyRetiring: the gateway uses the tenant's own names again,
+	//     since AnnotationPraxisStandbyTime; the standby is deleted after the
+	//     drain.
+	AnnotationPraxisStandby = "maas.opendatahub.io/praxis-standby"
+
+	PraxisStandbyStaging  = "staging"
+	PraxisStandbyReady    = "ready"
+	PraxisStandbyActive   = "active"
+	PraxisStandbyRetiring = "retiring"
+
+	// AnnotationPraxisStandbyTime is when the standby began retiring (RFC 3339).
+	AnnotationPraxisStandbyTime = "maas.opendatahub.io/praxis-standby-time"
+
 	// AnnotationAITenantName and AnnotationAITenantNamespace identify the
 	// AITenant that owns a MaasTenantConfig (mirrors maas-controller's
 	// tenantreconcile.AnnotationAITenantName / AnnotationAITenantNamespace,
