@@ -440,7 +440,10 @@ Two more `MaasTenantConfig` annotations carry this; see maas-controller's
   with the default OpenShift gateway proxy settings). That drain, not the
   handover drain, bounds a response that streams across either move.
 - The drain is 2 minutes, or `maas.opendatahub.io/payload-processing-handover-drain`
-  (0s to 30m) on the `MaasTenantConfig`. Both controllers read it.
+  (0s to 30m) on the `MaasTenantConfig`. Both controllers read it. A drain
+  shorter than the listener drain, `0s` included, deletes the replaced ExtProc
+  while open connections can still call it, and cuts those responses before
+  the listener drain ends.
 - A request withdrawn while the status is absent (the migration gate blocked,
   or maas-controller fell back to deleting IPP first) deletes the standby. A
   maas-controller without the handover never sets the request, and the

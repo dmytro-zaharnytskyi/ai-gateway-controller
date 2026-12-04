@@ -1458,14 +1458,12 @@ func overlayNotReady(reason string) (bool, string, error) {
 const managedByLabel = "app.kubernetes.io/managed-by"
 
 // waitForForeignOwnership refuses to apply over an object another controller
-// manages. takenOver names the one EnvoyFilter a handover replaces in place;
-// empty exempts nothing.
+// manages. takenOver names the one EnvoyFilter a handover replaces in place,
+// and only while it is maas-controller's: render.Apply forces ownership, so
+// any other owner of that name is refused like the rest. Empty exempts nothing.
 func (r *Reconciler) waitForForeignOwnership(ctx context.Context, resources []unstructured.Unstructured, takenOver string) error {
 	for i := range resources {
 		desired := &resources[i]
-		if takenOver != "" && desired.GetKind() == gvkEnvoyFilter.Kind && desired.GetName() == takenOver {
-			continue
-		}
 		current := &unstructured.Unstructured{}
 		current.SetGroupVersionKind(desired.GroupVersionKind())
 		if err := r.APIReader.Get(ctx, client.ObjectKeyFromObject(desired), current); err != nil {
@@ -1479,9 +1477,13 @@ func (r *Reconciler) waitForForeignOwnership(ctx context.Context, resources []un
 		if isReleasedPluginConfigMap(desired) && isManagedFalse(current) {
 			continue
 		}
-		if current.GetLabels()[managedByLabel] != render.FieldOwner {
-			return fmt.Errorf("%s %s/%s is managed by %q", desired.GetKind(), desired.GetNamespace(), desired.GetName(), current.GetLabels()[managedByLabel])
+		if current.GetLabels()[managedByLabel] == render.FieldOwner {
+			continue
 		}
+		if takenOver != "" && desired.GetKind() == gvkEnvoyFilter.Kind && desired.GetName() == takenOver && ownedByMaaSController(current) {
+			continue
+		}
+		return fmt.Errorf("%s %s/%s is managed by %q", desired.GetKind(), desired.GetNamespace(), desired.GetName(), current.GetLabels()[managedByLabel])
 	}
 	return nil
 }

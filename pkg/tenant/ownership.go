@@ -64,15 +64,23 @@ func hasSSAFieldManager(obj *unstructured.Unstructured, manager string) bool {
 // maas-controller) — so the peer controller can recreate the shared names in
 // its own schema.
 func shouldDeletePraxisResource(obj *unstructured.Unstructured) bool {
-	labels := obj.GetLabels()
-	if labels[LabelManagedBy] == maasControllerFieldOwner {
-		return false
-	}
-	if hasSSAFieldManager(obj, maasControllerFieldOwner) && !hasSSAFieldManager(obj, render.FieldOwner) && labels[LabelManagedBy] != ManagedByAIGatewayController {
+	if ownedByMaaSController(obj) {
 		return false
 	}
 	if isManagedFalse(obj) {
 		return true
 	}
-	return labels[LabelManagedBy] == ManagedByAIGatewayController || hasSSAFieldManager(obj, render.FieldOwner)
+	return obj.GetLabels()[LabelManagedBy] == ManagedByAIGatewayController || hasSSAFieldManager(obj, render.FieldOwner)
+}
+
+// ownedByMaaSController reports whether obj is a legacy IPP object of
+// maas-controller: it carries maas-controller's managed-by label, or
+// maas-controller applied it and this controller has not.
+func ownedByMaaSController(obj *unstructured.Unstructured) bool {
+	labels := obj.GetLabels()
+	if labels[LabelManagedBy] == maasControllerFieldOwner {
+		return true
+	}
+	return hasSSAFieldManager(obj, maasControllerFieldOwner) && !hasSSAFieldManager(obj, render.FieldOwner) &&
+		labels[LabelManagedBy] != ManagedByAIGatewayController
 }

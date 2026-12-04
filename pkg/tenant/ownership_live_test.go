@@ -40,6 +40,98 @@ func TestWaitForForeignOwnershipUsesLiveReads(t *testing.T) {
 	}
 }
 
+// A handover replaces the legacy EnvoyFilter in place, and render.Apply forces
+// ownership: the exemption must hold for maas-controller's filter and for
+// nobody else's under that name.
+func TestWaitForForeignOwnershipTakesOverOnlyMaaSControllersEnvoyFilter(t *testing.T) {
+	const name = "payload-processing-tenant"
+	desired := &unstructured.Unstructured{}
+	desired.SetGroupVersionKind(gvkEnvoyFilter)
+	desired.SetName(name)
+	desired.SetNamespace("gateway-system")
+
+	live := func(labels map[string]string, managers ...string) *unstructured.Unstructured {
+		filter := desired.DeepCopy()
+		filter.SetLabels(labels)
+		var managedFields []any
+		for _, manager := range managers {
+			managedFields = append(managedFields, map[string]any{"manager": manager})
+		}
+		if managedFields != nil {
+			_ = unstructured.SetNestedSlice(filter.Object, managedFields, "metadata", "managedFields")
+		}
+		return filter
+	}
+	tests := []struct {
+		name      string
+		live      *unstructured.Unstructured
+		takenOver string
+		wantErr   string
+	}{
+		{
+			// What maas-controller leaves on a cluster: its field manager and tenant labels.
+			name:      "applied by maas-controller",
+			live:      live(map[string]string{"maas.opendatahub.io/tenant-name": "tenant"}, maasControllerFieldOwner),
+			takenOver: name,
+		},
+		{
+			name:      "labelled as maas-controller's",
+			live:      live(map[string]string{managedByLabel: maasControllerFieldOwner}),
+			takenOver: name,
+		},
+		{name: "absent", takenOver: name},
+		{
+			name:      "already this controller's",
+			live:      live(map[string]string{managedByLabel: ManagedByAIGatewayController}, maasControllerFieldOwner, "ai-gateway-controller"),
+			takenOver: name,
+		},
+		{
+			name:      "another controller's",
+			live:      live(map[string]string{managedByLabel: "another-controller"}, "another-controller"),
+			takenOver: name,
+			wantErr:   "another-controller",
+		},
+		{
+			name:      "nobody's that this controller knows",
+			live:      live(nil),
+			takenOver: name,
+			wantErr:   "is managed by",
+		},
+		{
+			name:    "maas-controller's outside a takeover",
+			live:    live(nil, maasControllerFieldOwner),
+			wantErr: "is managed by",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			liveClient := fake.NewClientBuilder().WithScheme(mtcSchemeForTests()).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(_ context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, _ ...client.GetOption) error {
+					if tt.live == nil {
+						return apierrors.NewNotFound(schema.GroupResource{Group: gvkEnvoyFilter.Group, Resource: "envoyfilters"}, key.Name)
+					}
+					out, ok := obj.(*unstructured.Unstructured)
+					if !ok {
+						return errors.New("unexpected object type")
+					}
+					tt.live.DeepCopyInto(out)
+					return nil
+				},
+			}).Build()
+			r := &Reconciler{Client: fake.NewClientBuilder().WithScheme(mtcSchemeForTests()).Build(), APIReader: liveClient}
+
+			err := r.waitForForeignOwnership(context.Background(), []unstructured.Unstructured{*desired}, tt.takenOver)
+
+			switch {
+			case tt.wantErr == "" && err != nil:
+				t.Fatalf("waitForForeignOwnership: %v, want the takeover allowed", err)
+			case tt.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tt.wantErr)):
+				t.Fatalf("waitForForeignOwnership error = %v, want one containing %q", err, tt.wantErr)
+			}
+		})
+	}
+}
+
 func TestOmitOptionalUnavailableResourcesDropsMissingServiceMonitor(t *testing.T) {
 	scheme := mtcSchemeForTests()
 	deploy := &unstructured.Unstructured{}
