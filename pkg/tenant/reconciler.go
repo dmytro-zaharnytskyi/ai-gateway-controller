@@ -1477,13 +1477,17 @@ func (r *Reconciler) waitForForeignOwnership(ctx context.Context, resources []un
 		if isReleasedPluginConfigMap(desired) && isManagedFalse(current) {
 			continue
 		}
-		if current.GetLabels()[managedByLabel] == render.FieldOwner {
+		owner := current.GetLabels()[managedByLabel]
+		if owner == render.FieldOwner {
 			continue
 		}
-		if takenOver != "" && desired.GetKind() == gvkEnvoyFilter.Kind && desired.GetName() == takenOver && ownedByMaaSController(current) {
+		// A managed-by label that names anyone else outranks maas-controller's field
+		// manager: managed fields say who applied a field, not who owns the object.
+		if takenOver != "" && desired.GetKind() == gvkEnvoyFilter.Kind && desired.GetName() == takenOver &&
+			(owner == "" || owner == maasControllerFieldOwner) && ownedByMaaSController(current) {
 			continue
 		}
-		return fmt.Errorf("%s %s/%s is managed by %q", desired.GetKind(), desired.GetNamespace(), desired.GetName(), current.GetLabels()[managedByLabel])
+		return fmt.Errorf("%s %s/%s is managed by %q", desired.GetKind(), desired.GetNamespace(), desired.GetName(), owner)
 	}
 	return nil
 }

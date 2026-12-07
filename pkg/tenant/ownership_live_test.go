@@ -92,6 +92,13 @@ func TestWaitForForeignOwnershipTakesOverOnlyMaaSControllersEnvoyFilter(t *testi
 			wantErr:   "another-controller",
 		},
 		{
+			// maas-controller's field manager on an object that names another owner.
+			name:      "another controller's that maas-controller also applied to",
+			live:      live(map[string]string{managedByLabel: "another-controller"}, maasControllerFieldOwner, "another-controller"),
+			takenOver: name,
+			wantErr:   "another-controller",
+		},
+		{
 			name:      "nobody's that this controller knows",
 			live:      live(nil),
 			takenOver: name,
