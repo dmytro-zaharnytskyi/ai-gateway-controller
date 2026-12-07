@@ -227,7 +227,8 @@ func setPraxisStandby(mtc *unstructured.Unstructured, value string, since time.T
 	} else {
 		annotations[AnnotationPraxisStandby] = value
 		if value == PraxisStandbyRetiring {
-			annotations[AnnotationPraxisStandbyTime] = since.UTC().Format(time.RFC3339)
+			// To the nanosecond: a drain can be shorter than a second.
+			annotations[AnnotationPraxisStandbyTime] = since.UTC().Format(time.RFC3339Nano)
 		}
 	}
 	mtc.SetAnnotations(annotations)
@@ -303,7 +304,7 @@ func handoverDrain(mtc *unstructured.Unstructured) time.Duration {
 // standbyRetiresIn is how long a retiring standby still has to drain. A
 // standby with no readable start has drained.
 func standbyRetiresIn(mtc *unstructured.Unstructured) time.Duration {
-	since, err := time.Parse(time.RFC3339, mtc.GetAnnotations()[AnnotationPraxisStandbyTime])
+	since, err := time.Parse(time.RFC3339Nano, mtc.GetAnnotations()[AnnotationPraxisStandbyTime])
 	if err != nil {
 		return 0
 	}

@@ -1661,8 +1661,9 @@ func seedPraxisOwnedForCleanup(tenantID, namespace string) []client.Object {
 func TestReconcileCleansUpAndRemovesFinalizerWhenSwitchedAwayFromPraxis(t *testing.T) {
 	scheme := mtcSchemeForTests()
 	// Explicit ipp: this tenant switched back to legacy IPP, but our
-	// finalizer from when it was praxis is still present.
-	mtc := withMTCFinalizer(newMTC("tenant-ns", "redteam", PayloadProcessingBackendIPP, "redteam", "ai-tenants"))
+	// finalizer and the steady status from when praxis served it are still
+	// present.
+	mtc := withMarker(withMTCFinalizer(newMTC("tenant-ns", "redteam", PayloadProcessingBackendIPP, "redteam", "ai-tenants")), PayloadProcessingStatusSteady)
 	aitenant := newAITenantOwner("redteam", "ai-tenants", AITenantPhaseActive, "my-gateway", "tenant-ns", "tenant-ns")
 	rec := &recorder{}
 	seed := seedPraxisOwnedForCleanup("redteam", "tenant-ns")

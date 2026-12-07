@@ -405,7 +405,9 @@ doc comment for the full state machine this mirrors. In short:
   the selector object disappeared.
 - After a full, successful switch-off cleanup (`Reconciler.cleanup`), this
   controller writes `cleanup-complete` (`MarkPayloadProcessingCleanupComplete`)
-  so maas-controller may claim to absent and (re)deploy legacy IPP.
+  so maas-controller may claim to absent and (re)deploy legacy IPP. A tenant
+  switched away while the status is absent had at most a standby next to IPP:
+  the cleanup removes it and its marker, and the status stays absent.
 
 #### IPP to Praxis handover without a serving gap (RHAI-48850)
 

@@ -888,7 +888,10 @@ func (r *Reconciler) advanceHandover(
 	if plan.phase == phaseStage {
 		// maas-controller answers with the status, which starts the next pass.
 		log.Info("praxis standby is available", "namespace", gatewayNamespace)
-		return false, ctrl.Result{RequeueAfter: r.ResyncInterval}, r.markPraxisStandby(ctx, mtc, PraxisStandbyReady)
+		if err := r.markPraxisStandby(ctx, mtc, PraxisStandbyReady); err != nil {
+			return false, ctrl.Result{}, err
+		}
+		return false, ctrl.Result{RequeueAfter: r.ResyncInterval}, nil
 	}
 	if err := render.Apply(ctx, r.Client, envoyFilters); err != nil {
 		log.Error(err, "praxis-extproc EnvoyFilter apply failed for tenant; will retry")
@@ -1558,7 +1561,9 @@ func (r *Reconciler) omitUnmanagedReleasedPluginConfigMaps(
 // has since switched away (or dropped the annotation): clean up whatever
 // was applied, signal maas-controller that it may now (re)deploy legacy IPP
 // (see MarkPayloadProcessingCleanupComplete), then release the finalizer.
-// Otherwise this tenant never used praxis and there is nothing to do.
+// A tenant that switched away before praxis took it over gets no signal: IPP
+// never stopped serving it. Otherwise this tenant never used praxis and there
+// is nothing to do.
 func (r *Reconciler) reconcileNotPraxis(ctx context.Context, log logr.Logger, mtc *unstructured.Unstructured, tenantID string) (ctrl.Result, error) {
 	if !controllerutil.ContainsFinalizer(mtc, PraxisCleanupFinalizer) {
 		log.V(1).Info("MaasTenantConfig does not use the praxis payload processing backend; nothing to do")
@@ -1588,7 +1593,15 @@ func (r *Reconciler) reconcileNotPraxis(ctx context.Context, log logr.Logger, mt
 			return ctrl.Result{}, fmt.Errorf("cleanup standalone praxis: %w", err)
 		}
 	}
-	if err := MarkPayloadProcessingCleanupComplete(ctx, r.Client, mtc); err != nil {
+	if PayloadProcessingStatus(mtc) == "" {
+		// The legacy IPP still serves the tenant: praxis ran at most a standby
+		// next to it. cleanup-complete would report a takeover that never
+		// happened, and a switch back to praxis could claim it as
+		// maas-controller's word that IPP is gone.
+		if err := r.markPraxisStandby(ctx, mtc, ""); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else if err := MarkPayloadProcessingCleanupComplete(ctx, r.Client, mtc); err != nil {
 		return ctrl.Result{}, fmt.Errorf("mark payload-processing cleanup complete: %w", err)
 	}
 	log.Info("praxis-extproc resources cleaned up after switching away from praxis", "tenantID", tenantID, "namespace", gatewayNamespace)

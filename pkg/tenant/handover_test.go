@@ -34,6 +34,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/opendatahub-io/ai-gateway-controller/pkg/constants"
 	"github.com/opendatahub-io/ai-gateway-controller/pkg/render"
@@ -587,6 +588,26 @@ func TestHandoverStagesStandbyNextToLegacyIPP(t *testing.T) {
 	}
 }
 
+// A failed pass asks for its retry with the error alone: controller-runtime
+// ignores a requeue delay returned next to one, and warns about it.
+func TestHandoverReturnsOnlyTheErrorWhenTheReadyMarkerIsRefused(t *testing.T) {
+	annotations := map[string]string{
+		AnnotationPayloadProcessingHandover: PayloadProcessingHandoverRequested,
+		AnnotationPraxisStandby:             PraxisStandbyStaging,
+	}
+	objects := append(extProcDeployments(StandbyID(handoverTenant), true), legacyEnvoyFilter())
+	h := newHandoverRun(t, annotations, objects...)
+	h.refuseMarker = PraxisStandbyReady
+
+	res, err := h.r.Reconcile(context.Background(), mtcRequest(handoverNamespace))
+	if err == nil {
+		t.Fatal("Reconcile succeeded, want the marker write error so the pass is retried")
+	}
+	if !res.IsZero() {
+		t.Fatalf("result = %+v next to an error, want none", res)
+	}
+}
+
 // maas-controller deletes IPP first when no answer comes in time. An answer
 // decided on an older read must not land on top of that.
 func TestHandoverAnswerIsRefusedOnceTheTenantConfigChanged(t *testing.T) {
@@ -815,6 +836,35 @@ func TestHandoverSettlesOnTheTenantsOwnNames(t *testing.T) {
 	}
 }
 
+// The standby drains from the moment it began retiring, not from the start of
+// that second: a drain shorter than a second would otherwise be over at once.
+func TestHandoverKeepsADrainShorterThanASecond(t *testing.T) {
+	const drain = 500 * time.Millisecond
+	annotations := map[string]string{
+		AnnotationPayloadProcessingStatus:        PayloadProcessingStatusSteady,
+		AnnotationPraxisStandby:                  PraxisStandbyActive,
+		AnnotationPayloadProcessingHandoverDrain: drain.String(),
+	}
+	objects := append(extProcDeployments(StandbyID(handoverTenant), true), extProcDeployments(handoverTenant, true)...)
+	h := newHandoverRun(t, annotations, objects...)
+	now := handoverClock.Add(750 * time.Millisecond)
+	handoverNow = func() time.Time { return now }
+
+	if res := h.reconcile(t); res.RequeueAfter != drain {
+		t.Fatalf("RequeueAfter = %v, want the drain %v", res.RequeueAfter, drain)
+	}
+	got := h.annotations(t)
+	if got[AnnotationPraxisStandby] != PraxisStandbyRetiring {
+		t.Fatalf("%s = %q, want %q", AnnotationPraxisStandby, got[AnnotationPraxisStandby], PraxisStandbyRetiring)
+	}
+	if want := now.Format(time.RFC3339Nano); got[AnnotationPraxisStandbyTime] != want {
+		t.Fatalf("%s = %q, want %q", AnnotationPraxisStandbyTime, got[AnnotationPraxisStandbyTime], want)
+	}
+	if deleted := h.deleted(); len(deleted) != 0 {
+		t.Fatalf("deleted %v: the standby still finishes the requests it took", deleted)
+	}
+}
+
 func TestHandoverDeletesTheStandbyAfterItsDrain(t *testing.T) {
 	standby := StandbyID(handoverTenant)
 	retiringSince := func(age time.Duration, extra map[string]string) map[string]string {
@@ -970,6 +1020,48 @@ func TestSwitchBackToIPPDeletesTheStandbyToo(t *testing.T) {
 	}
 	if value, present := got.GetAnnotations()[AnnotationPraxisStandby]; present {
 		t.Fatalf("%s = %q, want it removed with the standby", AnnotationPraxisStandby, value)
+	}
+}
+
+// A tenant that leaves praxis while its standby still waits next to the legacy
+// IPP was never taken over, so there is no cleanup to report: a
+// cleanup-complete here could be claimed by a later switch to praxis as
+// maas-controller's word that IPP is gone.
+func TestSwitchBackToIPPBeforeTheTakeoverLeavesTheStatusAbsent(t *testing.T) {
+	standby := StandbyID(handoverTenant)
+	mtc := withMTCFinalizer(newMTC(handoverNamespace, handoverTenant, PayloadProcessingBackendIPP, handoverTenant, "ai-tenants"))
+	annotations := mtc.GetAnnotations()
+	annotations[AnnotationPayloadProcessingHandover] = PayloadProcessingHandoverRequested
+	annotations[AnnotationPraxisStandby] = PraxisStandbyReady
+	mtc.SetAnnotations(annotations)
+	aitenant := newAITenantOwner(handoverTenant, "ai-tenants", "Pending", "my-gateway", handoverNamespace, handoverNamespace)
+	rec := &recorder{}
+	objects := append([]client.Object{mtc, aitenant, legacyEnvoyFilter()}, extProcDeployments(standby, true)...)
+	c := fake.NewClientBuilder().WithScheme(mtcSchemeForTests()).WithObjects(objects...).WithInterceptorFuncs(rec.funcs()).Build()
+	r := &Reconciler{Client: c, APIReader: c, ManifestPath: manifestPath, Image: "img", ResyncInterval: time.Minute}
+
+	if _, err := r.Reconcile(context.Background(), mtcRequest(handoverNamespace)); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	_, _, deleted := rec.snapshot()
+	assertContains(t, deleted, PayloadPreProcessingDeploymentName(standby))
+	assertContains(t, deleted, PayloadProcessingDeploymentName(standby))
+	if legacy := PayloadProcessingEnvoyFilterName(handoverTenant); slices.Contains(deleted, legacy) {
+		t.Fatalf("deleted EnvoyFilter %s, which still sends the tenant to the legacy IPP", legacy)
+	}
+
+	got := NewMaasTenantConfig()
+	if err := c.Get(context.Background(), mtcRequest(handoverNamespace).NamespacedName, got); err != nil {
+		t.Fatalf("get MaasTenantConfig: %v", err)
+	}
+	if status, present := got.GetAnnotations()[AnnotationPayloadProcessingStatus]; present {
+		t.Fatalf("status = %q, want it absent: the legacy IPP never stopped serving", status)
+	}
+	if value, present := got.GetAnnotations()[AnnotationPraxisStandby]; present {
+		t.Fatalf("%s = %q, want it removed with the standby", AnnotationPraxisStandby, value)
+	}
+	if controllerutil.ContainsFinalizer(got, PraxisCleanupFinalizer) {
+		t.Fatalf("finalizer %s is still set after the cleanup", PraxisCleanupFinalizer)
 	}
 }
 

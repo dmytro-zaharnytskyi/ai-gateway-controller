@@ -154,7 +154,8 @@ const (
 	PraxisStandbyActive   = "active"
 	PraxisStandbyRetiring = "retiring"
 
-	// AnnotationPraxisStandbyTime is when the standby began retiring (RFC 3339).
+	// AnnotationPraxisStandbyTime is when the standby began retiring (RFC 3339,
+	// with the fraction of a second).
 	AnnotationPraxisStandbyTime = "maas.opendatahub.io/praxis-standby-time"
 
 	// AnnotationAITenantName and AnnotationAITenantNamespace identify the
