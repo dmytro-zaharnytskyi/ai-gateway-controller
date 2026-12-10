@@ -49,6 +49,24 @@ func batchAPIRoute(namespace, name string) *unstructured.Unstructured {
 	}}
 }
 
+// namedRuleRoute is a route on the tenant's gateway whose only rule carries a
+// name. Istio names the rule's Envoy route by that name alone.
+func namedRuleRoute(namespace, name, ruleName string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "gateway.networking.k8s.io/v1",
+		"kind":       "HTTPRoute",
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+		"spec": map[string]any{
+			"parentRefs": []any{map[string]any{"name": gatewayName, "namespace": gatewayNamespace}},
+			"rules": []any{map[string]any{
+				"name":        ruleName,
+				"matches":     []any{map[string]any{"path": map[string]any{"type": "PathPrefix", "value": "/llm/model"}}},
+				"backendRefs": []any{map[string]any{"name": name, "port": int64(8000)}},
+			}},
+		},
+	}}
+}
+
 // ownedByBatchGateway marks the route as rendered by the batch operator for an
 // LLMBatchGateway, which the operator makes its controller owner. No garbage
 // collector runs here, so the owner does not have to exist.
@@ -165,6 +183,22 @@ func testBatchRouteExemption(t *testing.T, c client.Client) {
 	// and on nothing else: not on its rule that also takes another path, and
 	// not on the hand-written route.
 	exempt := []string{batchNamespace + ".batch-gateway-apiserver.0", batchNamespace + ".batch-gateway-apiserver.1"}
+	awaitBatchExemption(t, c, namespace, exempt)
+
+	// When another route names a rule after the Envoy route of the first batch
+	// rule, and the gateway accepts it. Istio would give both rules that name.
+	named := namedRuleRoute(batchNamespace, "named-rule", exempt[0])
+	require.NoError(t, c.Create(t.Context(), named))
+	acceptRoute(t, c, named)
+
+	// Then that name is no longer exempted: the override would turn the shared
+	// ExtProc off on the named rule as well.
+	awaitBatchExemption(t, c, namespace, exempt[1:])
+
+	// When the named rule is gone.
+	require.NoError(t, c.Delete(t.Context(), named))
+
+	// Then both batch rules are exempted again.
 	awaitBatchExemption(t, c, namespace, exempt)
 
 	// When the route is detached from the gateway. Again only its status changes.

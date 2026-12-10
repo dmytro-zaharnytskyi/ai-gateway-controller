@@ -53,6 +53,14 @@ func batchRule(matches ...map[string]any) map[string]any {
 	return map[string]any{"matches": list}
 }
 
+// namedRule is a rule that carries a name, which Istio uses as the name of its
+// Envoy route.
+func namedRule(name string, matches ...map[string]any) map[string]any {
+	rule := batchRule(matches...)
+	rule["name"] = name
+	return rule
+}
+
 // chartRules are the two rules the batch-gateway chart renders.
 func chartRules() []any {
 	return []any{
@@ -223,6 +231,25 @@ func TestBatchRules(t *testing.T) {
 	}
 }
 
+func TestGeneratedRouteNameShape(t *testing.T) {
+	tests := map[string]bool{
+		"batch-api.apiserver.0":       true,
+		"batch-api.apiserver.12":      true,
+		"batch-api.api.server.v1.3":   true, // an HTTPRoute name may hold dots
+		"":                            false,
+		"files":                       false,
+		"apiserver.0":                 false, // no namespace
+		"batch-api.apiserver.files":   false,
+		"batch-api.apiserver.01":      false, // Istio writes the index without a leading zero
+		"batch-api.apiserver.0.extra": false,
+	}
+	for name, want := range tests {
+		if got := generatedRouteNameShape(name); got != want {
+			t.Errorf("generatedRouteNameShape(%q) = %v, want %v", name, got, want)
+		}
+	}
+}
+
 func TestAcceptedRouteGateways(t *testing.T) {
 	route := batchRoute("batch-api", "route", chartRules())
 	withParentStatus(route, "tenant-gateway", "tenant-gateways", "True")
@@ -270,6 +297,19 @@ func TestBatchRouteChangedPredicate(t *testing.T) {
 	}
 	if pred.Generic(event.GenericEvent{Object: accepted()}) {
 		t.Error("a generic event was admitted")
+	}
+	// A rule named like a generated Envoy route name can take the name of a
+	// batch rule; any other rule name cannot.
+	withRuleNamed := func(name string) *unstructured.Unstructured {
+		rules := []any{namedRule(name, batchMatch("PathPrefix", "/llm/model"))}
+		return acceptedBy(withoutOwner(batchRoute("models", "model", rules)), "gw", "gw-ns")
+	}
+	if !pred.Create(event.CreateEvent{Object: withRuleNamed("batch-api.route.0")}) ||
+		!pred.Delete(event.DeleteEvent{Object: withRuleNamed("batch-api.route.0")}) {
+		t.Error("a route with a rule named like a generated Envoy route name was dropped")
+	}
+	if pred.Create(event.CreateEvent{Object: withRuleNamed("chat")}) {
+		t.Error("a route with an ordinary rule name was admitted")
 	}
 
 	updates := []struct {
@@ -341,6 +381,36 @@ func TestBatchRouteChangedPredicate(t *testing.T) {
 				route.SetGeneration(route.GetGeneration() + 1)
 				return route
 			}, false,
+		},
+		{
+			"a model route names a rule like a generated Envoy route name", modelRoute(),
+			func(route *unstructured.Unstructured) *unstructured.Unstructured {
+				rules := []any{namedRule("batch-api.route.0", batchMatch("PathPrefix", "/llm/model"))}
+				_ = unstructured.SetNestedSlice(route.Object, rules, "spec", "rules")
+				route.SetGeneration(route.GetGeneration() + 1)
+				return route
+			}, true,
+		},
+		{
+			"the Gateway accepts a route with such a rule name",
+			attachedTo(withoutOwner(batchRoute("models", "model",
+				[]any{namedRule("batch-api.route.0", batchMatch("PathPrefix", "/llm/model"))})), "gw", "gw-ns"),
+			func(route *unstructured.Unstructured) *unstructured.Unstructured {
+				return withParentStatus(route, "gw", "gw-ns", "True")
+			}, true,
+		},
+		{
+			"a route with such a rule name gets a label", withRuleNamed("batch-api.route.0"),
+			func(route *unstructured.Unstructured) *unstructured.Unstructured {
+				route.SetLabels(map[string]string{"touched": "true"})
+				return route
+			}, false,
+		},
+		{
+			"a batch route with such a rule name stops being the operator's",
+			acceptedBy(batchRoute("batch-api", "route", append(chartRules(),
+				namedRule("batch-api.route.9", batchMatch("PathPrefix", "/healthz")))), "gw", "gw-ns"),
+			withoutOwner, true,
 		},
 	}
 	for _, tt := range updates {
@@ -589,6 +659,55 @@ func TestReconcileExemptsOnlyBatchRulesOfAcceptedOperatorRoutes(t *testing.T) {
 			"a route that is being deleted is served until it is gone",
 			[]client.Object{withDeletionTimestamp(acceptedBy(batchRoute("batch-api", "leaving", chartRules()), gatewayName, gatewayNamespace))},
 			[]string{"batch-api.leaving.0", "batch-api.leaving.1"},
+		},
+		{
+			"a named rule of another route holds the Envoy route name of a batch rule",
+			[]client.Object{
+				acceptedBy(batchRoute("batch-api", "apiserver", chartRules()), gatewayName, gatewayNamespace),
+				acceptedBy(withoutOwner(batchRoute("models", "model", []any{
+					namedRule("batch-api.apiserver.0", batchMatch("PathPrefix", "/llm/model")),
+				})), gatewayName, gatewayNamespace),
+			},
+			[]string{"batch-api.apiserver.1"},
+		},
+		{
+			"named rules hold the Envoy route names of every batch rule",
+			[]client.Object{
+				acceptedBy(batchRoute("batch-api", "apiserver", chartRules()), gatewayName, gatewayNamespace),
+				acceptedBy(withoutOwner(batchRoute("models", "model", []any{
+					namedRule("batch-api.apiserver.0", batchMatch("PathPrefix", "/llm/model")),
+					namedRule("batch-api.apiserver.1", batchMatch("PathPrefix", "/llm/other")),
+				})), gatewayName, gatewayNamespace),
+			},
+			nil,
+		},
+		{
+			"a named rule of the batch route itself holds the name of its batch rule",
+			[]client.Object{acceptedBy(batchRoute("batch-api", "apiserver", []any{
+				batchRule(batchMatch("PathPrefix", "/v1/batches")),
+				namedRule("batch-api.apiserver.0", batchMatch("PathPrefix", "/v1/chat/completions")),
+			}), gatewayName, gatewayNamespace)},
+			nil,
+		},
+		{
+			"a named rule on a route another Gateway accepted takes nothing away",
+			[]client.Object{
+				acceptedBy(batchRoute("batch-api", "apiserver", chartRules()), gatewayName, gatewayNamespace),
+				acceptedBy(withoutOwner(batchRoute("models", "model", []any{
+					namedRule("batch-api.apiserver.0", batchMatch("PathPrefix", "/llm/model")),
+				})), "other-gateway", gatewayNamespace),
+			},
+			[]string{"batch-api.apiserver.0", "batch-api.apiserver.1"},
+		},
+		{
+			"a named rule on a route the Gateway did not accept takes nothing away",
+			[]client.Object{
+				acceptedBy(batchRoute("batch-api", "apiserver", chartRules()), gatewayName, gatewayNamespace),
+				withParentStatus(attachedTo(withoutOwner(batchRoute("models", "model", []any{
+					namedRule("batch-api.apiserver.0", batchMatch("PathPrefix", "/llm/model")),
+				})), gatewayName, gatewayNamespace), gatewayName, gatewayNamespace, "False"),
+			},
+			[]string{"batch-api.apiserver.0", "batch-api.apiserver.1"},
 		},
 		{
 			"two routes in a stable order",

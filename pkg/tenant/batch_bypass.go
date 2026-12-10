@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -167,7 +168,8 @@ func exemptBatchRoute(route *unstructured.Unstructured) bool {
 // of a rule "<namespace>.<HTTPRoute-name>.<rule-index>" and gives every match
 // of the rule that one name, but a named rule gets its bare name instead,
 // which a rule of any other route may share. An override on that name could
-// reach those, so named rules are not exempted.
+// reach those, so named rules are not exempted. The reverse case, a named rule
+// that takes the generated name of a batch rule, is for gatewayBatchRoutes.
 func batchRules(route *unstructured.Unstructured) (indices, named []int) {
 	for index, rule := range routeRules(route) {
 		matches := ruleMatches(rule)
@@ -181,14 +183,42 @@ func batchRules(route *unstructured.Unstructured) (indices, named []int) {
 		if !batchOnly {
 			continue
 		}
-		fields, _ := rule.(map[string]any)
-		if name, _ := fields["name"].(string); name != "" {
+		if ruleName(rule) != "" {
 			named = append(named, index)
 			continue
 		}
 		indices = append(indices, index)
 	}
 	return indices, named
+}
+
+// ruleName returns the name a rule carries, or "" for an unnamed rule.
+func ruleName(rule any) string {
+	fields, _ := rule.(map[string]any)
+	name, _ := fields["name"].(string)
+	return name
+}
+
+// generatedRouteNameShape reports whether a rule name has the shape of the
+// Envoy route name Istio generates for an unnamed rule,
+// "<namespace>.<HTTPRoute-name>.<rule-index>". Only such a name can equal the
+// name an exemption matches.
+func generatedRouteNameShape(name string) bool {
+	labels := strings.Split(name, ".")
+	if len(labels) < 3 {
+		return false
+	}
+	index := labels[len(labels)-1]
+	n, err := strconv.Atoi(index)
+	return err == nil && n >= 0 && strconv.Itoa(n) == index
+}
+
+// takesGeneratedRouteName reports whether a rule of the route carries a name
+// that could be the generated name of another rule.
+func takesGeneratedRouteName(route *unstructured.Unstructured) bool {
+	return slices.ContainsFunc(routeRules(route), func(rule any) bool {
+		return generatedRouteNameShape(ruleName(rule))
+	})
 }
 
 // parentGateway returns the Gateway a parent reference of a route in
@@ -237,36 +267,44 @@ func acceptedRouteGateways(route *unstructured.Unstructured) map[types.Namespace
 }
 
 // batchRouteChanged passes the HTTPRoute events that can change a tenant's
-// batch exemption. An update passes when either side is an exempt route, so a
-// route that stops being one loses its override, and only when its spec, its
-// owner or the Gateways that accept it changed: other status updates, such as
-// the conditions Kuadrant writes, change none of them. The accepted Gateways
-// are in the status, which a spec-only predicate would never see.
+// batch exemption. Two kinds of route can: an exempt route, and a route with
+// a rule named like a generated Envoy route name, which takes an exemption
+// away while it holds the name of a batch rule (gatewayBatchRoutes).
+//
+// An update passes when either side is such a route, so a route that stops
+// being one is seen, and only when its spec, its owner or the Gateways that
+// accept it changed: other status updates, such as the conditions Kuadrant
+// writes, change none of them. The accepted Gateways are in the status, which
+// a spec-only predicate would never see.
 func batchRouteChanged() predicate.Funcs {
-	exempt := func(obj client.Object) (*unstructured.Unstructured, bool) {
-		route, ok := asUnstructured(obj)
-		return route, ok && exemptBatchRoute(route)
+	watched := func(obj client.Object) (route *unstructured.Unstructured, exempt, ok bool) {
+		route, ok = asUnstructured(obj)
+		if !ok {
+			return nil, false, false
+		}
+		exempt = exemptBatchRoute(route)
+		return route, exempt, exempt || takesGeneratedRouteName(route)
 	}
 	return predicate.Funcs{
-		CreateFunc: func(e event.CreateEvent) bool { _, ok := exempt(e.Object); return ok },
+		CreateFunc: func(e event.CreateEvent) bool { _, _, ok := watched(e.Object); return ok },
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldRoute, was := exempt(e.ObjectOld)
-			newRoute, is := exempt(e.ObjectNew)
+			oldRoute, wasExempt, was := watched(e.ObjectOld)
+			newRoute, isExempt, is := watched(e.ObjectNew)
 			if !was && !is {
 				return false
 			}
-			return was != is || oldRoute.GetGeneration() != newRoute.GetGeneration() ||
+			return was != is || wasExempt != isExempt || oldRoute.GetGeneration() != newRoute.GetGeneration() ||
 				!maps.Equal(acceptedRouteGateways(oldRoute), acceptedRouteGateways(newRoute))
 		},
-		DeleteFunc:  func(e event.DeleteEvent) bool { _, ok := exempt(e.Object); return ok },
+		DeleteFunc:  func(e event.DeleteEvent) bool { _, _, ok := watched(e.Object); return ok },
 		GenericFunc: func(event.GenericEvent) bool { return false },
 	}
 }
 
 // maasTenantConfigsForBatchRoute maps a route to the tenants whose Gateway
-// accepted it: no other tenant's exemption names the route. The watch maps an
-// update for the route as it was and as it is, so the tenant of a Gateway that
-// stopped accepting the route is enqueued as well.
+// accepted it: no other tenant's exemption names the route or loses a name to
+// it. The watch maps an update for the route as it was and as it is, so the
+// tenant of a Gateway that stopped accepting the route is enqueued as well.
 func (r *Reconciler) maasTenantConfigsForBatchRoute(ctx context.Context, obj client.Object) []reconcile.Request {
 	route, ok := asUnstructured(obj)
 	if !ok {
@@ -308,6 +346,47 @@ func (r *Reconciler) maasTenantConfigsForBatchRoute(ctx context.Context, obj cli
 	return requests
 }
 
+// gatewayBatchRoutes returns the exempt routes among those the Gateway
+// accepted, and the Envoy route names that named rules of its accepted routes
+// hold, each with the route of that rule.
+//
+// An override matches an Envoy route by name alone, and a rule name may be
+// any dotted name, including the generated name of a batch rule. The override
+// for that batch rule would turn the shared ExtProc off on the named rule as
+// well, whatever route it belongs to, so the caller leaves such a name out.
+// Only routes the Gateway accepted count: no other route is on the Gateway,
+// and a route in a namespace the Gateway does not admit cannot take an
+// exemption away. A GRPCRoute rule can hold such a name too; this controller
+// does not read GRPCRoutes, so that case is not covered.
+func gatewayBatchRoutes(routes []unstructured.Unstructured, gateway types.NamespacedName) (
+	exempt []*unstructured.Unstructured, ruleNamed map[string]types.NamespacedName,
+) {
+	ruleNamed = map[string]types.NamespacedName{}
+	for i := range routes {
+		route := &routes[i]
+		isExempt := exemptBatchRoute(route)
+		var names []string
+		for _, rule := range routeRules(route) {
+			if name := ruleName(rule); name != "" {
+				names = append(names, name)
+			}
+		}
+		if !isExempt && len(names) == 0 {
+			continue
+		}
+		if _, accepted := acceptedRouteGateways(route)[gateway]; !accepted {
+			continue
+		}
+		for _, name := range names {
+			ruleNamed[name] = client.ObjectKeyFromObject(route)
+		}
+		if isExempt {
+			exempt = append(exempt, route)
+		}
+	}
+	return exempt, ruleNamed
+}
+
 // batchBypassRouteNames returns the Envoy route names of the batch rules of
 // every exempt route the Gateway accepted, in a stable order. A route that is
 // being deleted keeps its override: the Gateway serves it until it is gone,
@@ -318,16 +397,9 @@ func (r *Reconciler) batchBypassRouteNames(ctx context.Context, log logr.Logger,
 	if err := r.Client.List(ctx, routes); err != nil {
 		return nil, fmt.Errorf("list HTTPRoutes for the batch route exemption: %w", err)
 	}
-	gateway := types.NamespacedName{Namespace: gatewayNamespace, Name: gatewayName}
+	exempt, ruleNamed := gatewayBatchRoutes(routes.Items, types.NamespacedName{Namespace: gatewayNamespace, Name: gatewayName})
 	var names []string
-	for i := range routes.Items {
-		route := &routes.Items[i]
-		if !exemptBatchRoute(route) {
-			continue
-		}
-		if _, accepted := acceptedRouteGateways(route)[gateway]; !accepted {
-			continue
-		}
+	for _, route := range exempt {
 		indices, named := batchRules(route)
 		if len(named) > 0 {
 			log.Info("batch HTTPRoute rules with a name stay on the shared ExtProc: Istio names their Envoy routes after the rule, "+
@@ -335,7 +407,15 @@ func (r *Reconciler) batchBypassRouteNames(ctx context.Context, log logr.Logger,
 				"namespace", route.GetNamespace(), "name", route.GetName(), "rules", named)
 		}
 		for _, index := range indices {
-			names = append(names, fmt.Sprintf("%s.%s.%d", route.GetNamespace(), route.GetName(), index))
+			name := fmt.Sprintf("%s.%s.%d", route.GetNamespace(), route.GetName(), index)
+			if holder, taken := ruleNamed[name]; taken {
+				log.Info("a batch HTTPRoute rule stays on the shared ExtProc: a named rule on the same Gateway holds its Envoy route name, "+
+					"and an override on that name would reach both; rename that rule to exempt the batch rule",
+					"namespace", route.GetNamespace(), "name", route.GetName(), "rule", index,
+					"envoyRoute", name, "namedRuleRoute", holder.String())
+				continue
+			}
+			names = append(names, name)
 		}
 	}
 	slices.Sort(names)

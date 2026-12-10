@@ -311,7 +311,8 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(newMaaSModelRef(), handler.EnqueueRequestsFromMapFunc(r.enqueueMaasTenantConfigForModelRef)).
 		// A Batch API route that appears, changes its rules, is accepted by or
 		// detached from the tenant's Gateway, or is deleted changes the batch
-		// exemption without any change to the tenant.
+		// exemption without any change to the tenant. So does a route with a
+		// rule named like the Envoy route of a batch rule.
 		Watches(newHTTPRoute(), handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigsForBatchRoute),
 			builder.WithPredicates(batchRouteChanged())).
 		Complete(r)
