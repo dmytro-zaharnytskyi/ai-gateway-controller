@@ -99,6 +99,10 @@ func TestControlPlane(t *testing.T) {
 		awaitExtProcMaxRequests(t, c, namespace, tenant.DefaultExtProcMaxRequests, eventTimeout)
 	})
 
+	t.Run("a batch route leaves the shared ExtProc while the tenant's gateway accepts it", func(t *testing.T) {
+		testBatchRouteExemption(t, c)
+	})
+
 	t.Run("a tenant waiting for the IPP handoff installs Praxis when maas signals cleanup-complete", func(t *testing.T) {
 		// Given a Praxis tenant whose legacy IPP cleanup has not been signalled.
 		const namespace = "handoff-signal"

@@ -168,6 +168,13 @@ func PayloadProcessingExternalModelFilterNameForTenant(tenantID string) string {
 	return ResourceName(PayloadProcessingExternalModelFilterName, canonicalID(tenantID))
 }
 
+// BatchExtProcBypassEnvoyFilterName names the EnvoyFilter that turns the
+// shared ExtProc filters off on a tenant's Batch API routes. Like the other
+// EnvoyFilters it is the same object under a tenant's standby identifier.
+func BatchExtProcBypassEnvoyFilterName(tenantID string) string {
+	return ResourceName(BatchExtProcBypassName, canonicalID(tenantID))
+}
+
 func PayloadProcessingPluginsConfigMapForTenant(tenantID string) string {
 	return ResourceName(PayloadProcessingPluginsConfigMapName, tenantID)
 }

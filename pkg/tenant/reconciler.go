@@ -309,6 +309,11 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(nemoCalloutChanged())).
 		Watches(newMaaSSubscription(), handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigForNamespace)).
 		Watches(newMaaSModelRef(), handler.EnqueueRequestsFromMapFunc(r.enqueueMaasTenantConfigForModelRef)).
+		// A Batch API route that appears, changes its rules, is accepted by or
+		// detached from the tenant's Gateway, or is deleted changes the batch
+		// exemption without any change to the tenant.
+		Watches(newHTTPRoute(), handler.EnqueueRequestsFromMapFunc(r.maasTenantConfigsForBatchRoute),
+			builder.WithPredicates(batchRouteChanged())).
 		Complete(r)
 }
 
@@ -788,6 +793,15 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// The batch exemption is applied with the EnvoyFilters it overrides: a
+	// standby next to the legacy IPP gets neither.
+	batchBypass, err := r.batchBypass(ctx, log, tenantID, gatewayName, gatewayNamespace)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if batchBypass != nil {
+		resources = append(resources, *batchBypass)
+	}
 	plan.separateStandbyClusters(resources, mtc, tenantID, gatewayNamespace)
 	resources, envoyFilters, takenOver := plan.holdBackEnvoyFilters(resources, tenantID)
 	if err := r.waitForForeignOwnership(ctx, slices.Concat(resources, envoyFilters), takenOver); err != nil {
@@ -826,22 +840,7 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 	if err := r.cleanupOrphanedIPPHPAs(ctx, namingID, gatewayNamespace, scaling); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.pruneNemoCallerRBACAfterApply(ctx, mtc, tenantNamespace, resources); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// Drop any leftover tenant-scoped standalone Praxis hop from earlier
-	// releases. ExtProc is the dataplane; ExternalModel routes backend to
-	// provider ExternalName Services directly.
-	if err := r.deleteStandalonePraxis(ctx, tenantID, tenantNamespace); err != nil {
-		return ctrl.Result{}, err
-	}
-	// Drop leftover reader bindings from older installs. ExtProc must not hold
-	// API grants; both the main and post-split binding names may still exist.
-	if err := r.deleteResourceIfOwned(ctx, gvkClusterRoleBinding, PayloadProcessingReaderClusterRoleBindingNameForTenant(tenantID), ""); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.deleteResourceIfOwned(ctx, gvkClusterRoleBinding, PayloadProcessingReaderClusterRoleBindingPostNameForTenant(tenantID), ""); err != nil {
+	if err := r.pruneAfterApply(ctx, mtc, tenantID, gatewayNamespace, resources, batchBypass != nil); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -857,6 +856,41 @@ func (r *Reconciler) reconcilePraxis(ctx context.Context, log logr.Logger, mtc *
 		resync = noLaterThan(resync, constants.NotReadyRequeueInterval)
 	}
 	return ctrl.Result{RequeueAfter: resync}, nil
+}
+
+// pruneAfterApply deletes what a serving tenant no longer needs once its
+// resources are applied: SSA only upserts the current render set. resources is
+// that set, and batchExempt reports that it holds a batch exemption.
+func (r *Reconciler) pruneAfterApply(
+	ctx context.Context,
+	mtc *unstructured.Unstructured,
+	tenantID, gatewayNamespace string,
+	resources []unstructured.Unstructured,
+	batchExempt bool,
+) error {
+	tenantNamespace := mtc.GetNamespace()
+	if !batchExempt {
+		// The Gateway's last Batch API route is gone, or was never there.
+		if err := r.deleteResourceIfOwned(ctx, gvkEnvoyFilter, BatchExtProcBypassEnvoyFilterName(tenantID), gatewayNamespace); err != nil {
+			return err
+		}
+	}
+	if err := r.pruneNemoCallerRBACAfterApply(ctx, mtc, tenantNamespace, resources); err != nil {
+		return err
+	}
+
+	// Drop any leftover tenant-scoped standalone Praxis hop from earlier
+	// releases. ExtProc is the dataplane; ExternalModel routes backend to
+	// provider ExternalName Services directly.
+	if err := r.deleteStandalonePraxis(ctx, tenantID, tenantNamespace); err != nil {
+		return err
+	}
+	// Drop leftover reader bindings from older installs. ExtProc must not hold
+	// API grants; both the main and post-split binding names may still exist.
+	if err := r.deleteResourceIfOwned(ctx, gvkClusterRoleBinding, PayloadProcessingReaderClusterRoleBindingNameForTenant(tenantID), ""); err != nil {
+		return err
+	}
+	return r.deleteResourceIfOwned(ctx, gvkClusterRoleBinding, PayloadProcessingReaderClusterRoleBindingPostNameForTenant(tenantID), "")
 }
 
 // advanceHandover finishes the apply of a handover phase after the ExtProc of
@@ -1738,6 +1772,7 @@ func cleanupTargets(tenantID, gatewayNamespace, tenantNamespace string) []cleanu
 		{gvkEnvoyFilter, PayloadProcessingEnvoyFilterName(tenantID), gatewayNamespace},
 		{gvkEnvoyFilter, PayloadProcessingExternalModelFilterNameForTenant(tenantID), gatewayNamespace},
 		{gvkEnvoyFilter, PayloadProcessingExternalModelEnvoyFilterName(tenantID), gatewayNamespace},
+		{gvkEnvoyFilter, BatchExtProcBypassEnvoyFilterName(tenantID), gatewayNamespace},
 		{gvkDestinationRule, PayloadProcessingServiceName(tenantID), gatewayNamespace},
 		{gvkDestinationRule, PayloadPreProcessingServiceName(tenantID), gatewayNamespace},
 		{gvkDestinationRule, PayloadProcessingServiceName(tenantID), tenantNamespace},

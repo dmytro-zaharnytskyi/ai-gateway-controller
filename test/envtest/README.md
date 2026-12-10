@@ -43,6 +43,12 @@ API server, including on failure. The current kubeconfig is never used.
   on an existing Praxis tenant's MaasTenantConfig changes the ExtProc
   circuit-breaker `max_requests` in its gateway EnvoyFilter within the wait
   timeout, well before the one-minute resync.
+- On a Praxis tenant, the route the batch operator renders for an
+  LLMBatchGateway gets the shared ExtProc turned off on its `/v1/batches` and
+  `/v1/files` rules within five seconds of the tenant's gateway accepting it,
+  a status-only change, and gets it back as quickly when the route is detached
+  from the gateway or deleted. A rule that also takes another path and a batch
+  route no LLMBatchGateway controls are never exempted.
 - A Praxis tenant waiting for the legacy IPP handoff installs Praxis within
   five seconds of maas-controller writing `payload-processing-status:
   cleanup-complete`, faster than any requeue.
